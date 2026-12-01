@@ -121,7 +121,9 @@ def _smtp_settings():
 
 
 def notify_email(title, body, mail_to=""):
-    """SMTP 邮件通知 (标准库 smtplib)。未配置 SMTP 则静默跳过。
+    """SMTP 邮件通知 (标准库 smtplib)。返回 True=已发出, False=未发出/失败。
+    未配置 SMTP 不抛异常, 但会打印明确警告 —— 早前版本静默 return, 导致
+    "401 失效却没收到邮件" 变成无痕故障, 告警被无声吞掉。
     收件人支持 list 或逗号分隔字符串, 一次发给全部地址。"""
     s = _smtp_settings()
     raw = mail_to or os.environ.get("MAIL_TO") or DEFAULT_MAIL_TO
@@ -129,11 +131,16 @@ def notify_email(title, body, mail_to=""):
         recipients = [a.strip() for a in raw.split(',') if a.strip()]
     else:
         recipients = [a for a in raw if a]
-    if not s["host"] or not recipients:
-        return
+    if not s["host"]:
+        print("[mail] WARN: SMTP 未配置 (缺 SMTP_HOST), 邮件告警未发出 "
+              "— 检查 workflow env 是否传了 SMTP_HOST/SMTP_USER/SMTP_PASS/MAIL_FROM")
+        return False
+    if not recipients:
+        print("[mail] WARN: 无收件人, 邮件告警未发出")
+        return False
     if not s["mail_from"]:
         print("[mail] WARN: SMTP 已配主机但无 MAIL_FROM/SMTP_USER, 跳过邮件")
-        return
+        return False
     try:
         msg = MIMEText(body, "plain", "utf-8")
         msg["Subject"] = Header(title, "utf-8")
@@ -148,8 +155,10 @@ def notify_email(title, body, mail_to=""):
         server.sendmail(s["mail_from"], recipients, msg.as_string())
         server.quit()
         print(f"[mail] 邮件通知已发送 -> {', '.join(recipients)}")
+        return True
     except Exception as e:
         print(f"[mail] WARN: 邮件通知失败: {type(e).__name__}: {e}")
+        return False
 
 
 # ======== 推送通知 ========
@@ -368,28 +377,39 @@ def main():
     current_week = week_str()
     weekly = state.setdefault("weekly", {})
     if weekly.get("last_week") != current_week:
-        print(f"\n📅 本周首次运行，查询 {len(AccessTokenList)} 个账号资产用于周报")
-        prev_snapshot = weekly.get("snapshots") or {}
-        current_snapshot = {}
-        for j, token in enumerate(AccessTokenList):
-            code, voucher = query_assets(token)
-            current_snapshot[token_key(token)] = {
-                "customerCode": code,
-                "voucher": voucher,
-            }
-            if voucher is not None:
-                print(f"   ℹ️ [账号{code}] 金豆 {voucher}")
-            else:
-                print(f"   ⚠️ [账号{mask_account(token)}] 资产查询失败")
-            if j < len(AccessTokenList) - 1:
-                lo, hi = (8, 20) if os.environ.get('GITHUB_ACTIONS') == 'true' else (3, 8)
-                time.sleep(round(random.uniform(lo, hi), 1))
-        title, body = build_weekly_report(current_snapshot, prev_snapshot, current_week)
-        notify_email(title, body, os.getenv("MAIL_TO") or DEFAULT_MAIL_TO)
-        weekly["last_week"] = current_week
-        weekly["snapshots"] = current_snapshot
-        state_changed = True
-        print(f"✅ 周报已处理（周 key: {current_week}）")
+        pending = weekly.get("pending")
+        if not (pending and pending.get("week") == current_week):
+            print(f"\n📅 本周首次运行，查询 {len(AccessTokenList)} 个账号资产用于周报")
+            prev_snapshot = weekly.get("snapshots") or {}
+            current_snapshot = {}
+            for j, token in enumerate(AccessTokenList):
+                code, voucher = query_assets(token)
+                current_snapshot[token_key(token)] = {
+                    "customerCode": code,
+                    "voucher": voucher,
+                }
+                if voucher is not None:
+                    print(f"   ℹ️ [账号{code}] 金豆 {voucher}")
+                else:
+                    print(f"   ⚠️ [账号{mask_account(token)}] 资产查询失败")
+                if j < len(AccessTokenList) - 1:
+                    lo, hi = (8, 20) if os.environ.get('GITHUB_ACTIONS') == 'true' else (3, 8)
+                    time.sleep(round(random.uniform(lo, hi), 1))
+            pending = {"week": current_week, "current": current_snapshot, "prev": prev_snapshot}
+            weekly["pending"] = pending
+            state_changed = True
+        else:
+            print("\n📅 本周资产快照已就绪，复用上次查询结果（邮件未发出，重试不重复查资产）")
+        title, body = build_weekly_report(pending["current"], pending["prev"], current_week)
+        sent = notify_email(title, body, os.getenv("MAIL_TO") or DEFAULT_MAIL_TO)
+        if sent:
+            weekly["last_week"] = current_week
+            weekly["snapshots"] = pending["current"]
+            weekly.pop("pending", None)
+            state_changed = True
+            print(f"✅ 周报已发送（周 key: {current_week}）")
+        else:
+            print(f"⚠️ 周报未发出，保留 pending，本轮不记已发送，下轮重试")
     else:
         print(f"\n📅 本周周报已发送过（周 key: {current_week}），跳过")
 
@@ -456,9 +476,13 @@ def main():
         else:
             body = ("以下账号签到失败，请及时处理：\n\n"
                     + "\n".join(f"- {a}：{r}" for a, r in sorted(set(failed_accounts))))
-            notify_email("嘉立创签到异常", body, os.getenv("MAIL_TO") or DEFAULT_MAIL_TO)
-            notified[today] = reason
-            state_changed = True
+            sent = notify_email("嘉立创签到异常", body, os.getenv("MAIL_TO") or DEFAULT_MAIL_TO)
+            if sent:
+                # 只有真的发出去了才记"已通知"; 否则下轮必须重试, 不能被去重键永久吞掉
+                notified[today] = reason
+                state_changed = True
+            else:
+                print("[mail] 邮件未成功发出, 本轮不记已通知, 下轮重试")
 
     if state_changed:
         save_state(state)
